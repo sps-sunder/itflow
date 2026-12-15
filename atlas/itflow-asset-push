@@ -10,7 +10,8 @@ ITFlow through an API key whose user can only work assets for allowed clients.
 
 Config (root:mcp-itflow-assets 640, never readable by the agent):
   /etc/mcp/itflow-assets.env              ITFLOW_URL, ITFLOW_API_KEY, HOST_NAME_SUFFIX,
-                                          optional ITFLOW_FINGERPRINT (pin instead of CA check)
+                                          optional ITFLOW_FINGERPRINT (pin instead of CA check),
+                                          optional ITFLOW_KEY_MODE=header|legacy (default header)
   /etc/mcp/itflow-assets/clients.conf     <slug>=<itflow client_id>, one per line
   /etc/mcp/itflow-assets/pve/<host>.env   PVE_URL, PVE_TOKEN_ID, PVE_TOKEN_SECRET,
                                           PVE_FINGERPRINT (sha256, colon hex), PVE_CLIENT (slug)
@@ -147,11 +148,21 @@ class ITFlow:
         self.base = need(env, "ITFLOW_URL", path).rstrip("/")
         self.key = need(env, "ITFLOW_API_KEY", path)
         self.fp = env.get("ITFLOW_FINGERPRINT") or None  # optional pin, e.g. when reached on the LAN with an origin cert
+        # header: X-API-Key only (current ITFlow). legacy: also api_key in the JSON body (POST) and the
+        # query string (GET), for builds that predate header support. legacy puts the key in Apache's access log.
+        self.key_mode = env.get("ITFLOW_KEY_MODE", "header")
+        if self.key_mode not in ("header", "legacy"):
+            raise Fail(f"ITFLOW_KEY_MODE must be header or legacy in {path}")
 
     def _call(self, method, endpoint, params=None, payload=None):
         if endpoint not in ("assets/read.php", "assets/create.php", "assets/update.php"):
             raise Fail(f"endpoint {endpoint} is not allowed")  # hard boundary: assets only, no delete
         url = f"{self.base}/api/v1/{endpoint}"
+        if self.key_mode == "legacy":
+            if method == "GET":
+                params = dict(params or {}, api_key=self.key)
+            else:
+                payload = dict(payload or {}, api_key=self.key)
         if params:
             url += "?" + urllib.parse.urlencode(params)
         headers = {"X-API-Key": self.key, "Accept": "application/json", "User-Agent": "atlas-itflow-asset-push"}
