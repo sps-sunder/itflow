@@ -9,7 +9,8 @@ ITFlow through an API key whose user can only work assets for allowed clients.
   itflow-asset-push --apply <client-slug> <host> [--vms]    creates/updates (--apply must come first)
 
 Config (root:mcp-itflow-assets 640, never readable by the agent):
-  /etc/mcp/itflow-assets.env              ITFLOW_URL, ITFLOW_API_KEY, HOST_NAME_SUFFIX
+  /etc/mcp/itflow-assets.env              ITFLOW_URL, ITFLOW_API_KEY, HOST_NAME_SUFFIX,
+                                          optional ITFLOW_FINGERPRINT (pin instead of CA check)
   /etc/mcp/itflow-assets/clients.conf     <slug>=<itflow client_id>, one per line
   /etc/mcp/itflow-assets/pve/<host>.env   PVE_URL, PVE_TOKEN_ID, PVE_TOKEN_SECRET,
                                           PVE_FINGERPRINT (sha256, colon hex), PVE_CLIENT (slug)
@@ -145,6 +146,7 @@ class ITFlow:
     def __init__(self, env, path):
         self.base = need(env, "ITFLOW_URL", path).rstrip("/")
         self.key = need(env, "ITFLOW_API_KEY", path)
+        self.fp = env.get("ITFLOW_FINGERPRINT") or None  # optional pin, e.g. when reached on the LAN with an origin cert
 
     def _call(self, method, endpoint, params=None, payload=None):
         if endpoint not in ("assets/read.php", "assets/create.php", "assets/update.php"):
@@ -157,7 +159,7 @@ class ITFlow:
         if payload is not None:
             headers["Content-Type"] = "application/json"
             body = json.dumps(payload).encode()
-        status, data = https_request(url, method=method, headers=headers, body=body)
+        status, data = https_request(url, method=method, headers=headers, body=body, fingerprint=self.fp)
         try:
             doc = json.loads(data or b"{}")
         except ValueError:
