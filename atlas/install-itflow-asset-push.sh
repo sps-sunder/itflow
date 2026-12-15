@@ -51,5 +51,5 @@ jq --arg allow "Bash($B:*)" --arg ask "Bash($B --apply:*)" '
 jq -e . /tmp/ms.new >/dev/null && install -m 644 -o root -g root /tmp/ms.new "$S" && rm -f /tmp/ms.new
 
 echo "Installed commit: $(cat /opt/mcp/itflow-assets/COMMIT 2>/dev/null || echo unknown)"
-echo "Rules:"; jq -r '.permissions | to_entries[] | .key as $k | .value[] | select(test("itflow-asset-push|/etc/mcp|/opt/mcp")) | "  \($k): \(.)"' "$S"
+echo "Rules:"; jq -r '.permissions | to_entries[] | select(.value|type=="array") | .key as $k | .value[] | select(test("itflow-asset-push|/etc/mcp|/opt/mcp")) | "  \($k): \(.)"' "$S"
 echo "Next: sudo nano /etc/mcp/itflow-assets.env, /etc/mcp/itflow-assets/clients.conf and /etc/mcp/itflow-assets/pve/<host>.env, then restart claude sessions."
