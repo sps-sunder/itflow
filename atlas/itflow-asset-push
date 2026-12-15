@@ -1,0 +1,583 @@
+#!/usr/bin/python3 -I
+"""itflow-asset-push - record a client's Proxmox host and its VMs as ITFlow assets.
+
+Runs on Atlas as the service user mcp-itflow-assets (through the sudo rule), never as
+the agent. Reads the Proxmox host through a read-only API token (PVEAuditor) and
+ITFlow through an API key whose user can only work assets for allowed clients.
+
+  itflow-asset-push <client-slug> <host> [--vms]            dry run: prints the diff, writes nothing
+  itflow-asset-push --apply <client-slug> <host> [--vms]    creates/updates (--apply must come first)
+
+Config (root:mcp-itflow-assets 640, never readable by the agent):
+  /etc/mcp/itflow-assets.env              ITFLOW_URL, ITFLOW_API_KEY, HOST_NAME_SUFFIX,
+                                          optional ITFLOW_FINGERPRINT (pin instead of CA check),
+                                          optional ITFLOW_KEY_MODE=header|legacy (default header)
+  /etc/mcp/itflow-assets/clients.conf     <slug>=<itflow client_id>, one per line
+  /etc/mcp/itflow-assets/pve/<host>.env   PVE_URL, PVE_TOKEN_ID, PVE_TOKEN_SECRET,
+                                          PVE_FINGERPRINT (sha256, colon hex), PVE_CLIENT (slug)
+                                          optional: PVE_NODE, PVE_ASSET_NAME
+
+Rules: only assets/read.php, create.php and update.php are called. A field that has a
+value in ITFlow is never blanked. Make, model, serial, description and status are only
+filled when empty (techs own them after that). Atlas's own facts go in a marked block
+inside Notes; the rest of Notes is left alone. Templates are skipped. More than one
+match, or a match that is archived, stops the run. Exit codes: 0 ok, 2 config/usage,
+3 conflict, 4 API error.
+"""
+
+import hashlib
+import http.client
+import json
+import os
+import re
+import socket
+import ssl
+import sys
+import urllib.parse
+from datetime import datetime, timezone
+
+CONF_DIR = os.environ.get("ITFLOW_ASSETS_CONF_DIR", "/etc/mcp")  # tests only; the launcher clears the env
+MAIN_ENV = os.path.join(CONF_DIR, "itflow-assets.env")
+CLIENTS = os.path.join(CONF_DIR, "itflow-assets", "clients.conf")
+PVE_DIR = os.path.join(CONF_DIR, "itflow-assets", "pve")
+
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+MAC_RE = re.compile(r"([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})")
+NOTES_BEGIN = "--- atlas-itflow-assets (automatic, edits here are overwritten) ---"
+NOTES_END = "--- end atlas-itflow-assets ---"
+TIMEOUT = 20
+
+# Per-role VM description, matched on the VM name's suffix. First match wins.
+VM_ROLES = [
+    ("-rita", "RITA v5 network beacon detection (Zeek)"),
+    ("-canary", "Canary / deception sensor"),
+]
+
+
+class Fail(Exception):
+    def __init__(self, msg, code=2):
+        super().__init__(msg)
+        self.code = code
+
+
+# ---------- config ----------
+
+def read_env(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except FileNotFoundError:
+        raise Fail(f"missing config file {path}")
+    except PermissionError:
+        raise Fail(f"cannot read {path} (run through the sudo rule as mcp-itflow-assets)")
+    out = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+        out[k.strip()] = v
+    return out
+
+
+def need(env, key, path):
+    if not env.get(key):
+        raise Fail(f"{key} is not set in {path}")
+    return env[key]
+
+
+# ---------- HTTP ----------
+
+def https_request(url, method="GET", headers=None, body=None, fingerprint=None):
+    """One HTTPS request. With fingerprint, the server certificate's SHA-256 must match
+    (self-signed Proxmox certs); without it, normal CA + hostname verification."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https":
+        raise Fail(f"refusing non-HTTPS URL {u.scheme}://{u.hostname}")
+    if fingerprint:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE  # replaced by the pin check below, before any data is sent
+    else:
+        ctx = ssl.create_default_context()
+    conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=TIMEOUT, context=ctx)
+    try:
+        conn.connect()
+        if fingerprint:
+            der = conn.sock.getpeercert(binary_form=True)
+            got = hashlib.sha256(der).hexdigest()
+            want = fingerprint.replace(":", "").lower()
+            if got != want:
+                raise Fail(f"certificate fingerprint mismatch for {u.hostname} (got {fmt_fp(got)}); not sending the token", 4)
+        path = u.path + (("?" + u.query) if u.query else "")
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        return resp.status, data
+    except (OSError, socket.timeout, ssl.SSLError) as e:
+        raise Fail(f"cannot reach {u.hostname}:{u.port or 443}: {e}", 4)
+    finally:
+        conn.close()
+
+
+def fmt_fp(hexstr):
+    return ":".join(hexstr[i:i + 2] for i in range(0, len(hexstr), 2)).upper()
+
+
+class Proxmox:
+    def __init__(self, env, path):
+        self.base = need(env, "PVE_URL", path).rstrip("/")
+        self.auth = "PVEAPIToken={}={}".format(need(env, "PVE_TOKEN_ID", path), need(env, "PVE_TOKEN_SECRET", path))
+        self.fp = need(env, "PVE_FINGERPRINT", path)
+        self.tailnet_name = urllib.parse.urlsplit(self.base).hostname
+
+    def get(self, path, optional=False):
+        status, data = https_request(self.base + "/api2/json" + path, headers={"Authorization": self.auth}, fingerprint=self.fp)
+        if status != 200:
+            if optional:
+                return None
+            raise Fail(f"Proxmox GET {path} returned HTTP {status}", 4)
+        return json.loads(data or b"{}").get("data")
+
+
+class ITFlow:
+    def __init__(self, env, path):
+        self.base = need(env, "ITFLOW_URL", path).rstrip("/")
+        self.key = need(env, "ITFLOW_API_KEY", path)
+        self.fp = env.get("ITFLOW_FINGERPRINT") or None  # optional pin, e.g. when reached on the LAN with an origin cert
+        # header: X-API-Key only (current ITFlow). legacy: also api_key in the JSON body (POST) and the
+        # query string (GET), for builds that predate header support. legacy puts the key in Apache's access log.
+        self.key_mode = env.get("ITFLOW_KEY_MODE", "header")
+        if self.key_mode not in ("header", "legacy"):
+            raise Fail(f"ITFLOW_KEY_MODE must be header or legacy in {path}")
+
+    def _call(self, method, endpoint, params=None, payload=None):
+        if endpoint not in ("assets/read.php", "assets/create.php", "assets/update.php"):
+            raise Fail(f"endpoint {endpoint} is not allowed")  # hard boundary: assets only, no delete
+        url = f"{self.base}/api/v1/{endpoint}"
+        if self.key_mode == "legacy":
+            if method == "GET":
+                params = dict(params or {}, api_key=self.key)
+            else:
+                payload = dict(payload or {}, api_key=self.key)
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        headers = {"X-API-Key": self.key, "Accept": "application/json", "User-Agent": "atlas-itflow-asset-push"}
+        body = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(payload).encode()
+        status, data = https_request(url, method=method, headers=headers, body=body, fingerprint=self.fp)
+        try:
+            doc = json.loads(data or b"{}")
+        except ValueError:
+            snippet = re.sub(r"\s+", " ", (data or b"")[:300].decode("utf-8", "replace")).strip()
+            raise Fail(f"ITFlow {endpoint} returned HTTP {status} and no JSON, so something in front of ITFlow "
+                       f"(proxy, WAF, wrong ITFLOW_URL) answered. Body starts: {snippet!r}", 4)
+        if status in (401, 403):
+            raise Fail(f"ITFlow refused {endpoint} (HTTP {status}): {doc.get('message', '')}", 4)
+        return doc
+
+    def assets_for_client(self, client_id):
+        rows, offset = [], 0
+        while True:
+            doc = self._call("GET", "assets/read.php", {"client_id": client_id, "limit": 200, "offset": offset})
+            batch = doc.get("data") or [] if str(doc.get("success")) == "True" else []
+            rows.extend(batch)
+            if len(batch) < 200:
+                return rows
+            offset += 200
+
+    def create(self, payload):
+        doc = self._call("POST", "assets/create.php", payload=payload)
+        if str(doc.get("success")) != "True":
+            raise Fail(f"create {payload.get('asset_name')} failed: {doc.get('message', doc)}", 4)
+        return int(doc["data"][0]["insert_id"]), doc.get("asset_specs_not_kept")
+
+    def update(self, payload):
+        doc = self._call("POST", "assets/update.php", payload=payload)
+        if str(doc.get("success")) != "True":
+            raise Fail(f"update asset {payload.get('asset_id')} failed: {doc.get('message', doc)}", 4)
+        return doc.get("asset_specs_not_kept")
+
+
+# ---------- collect from Proxmox ----------
+
+def whole(x):
+    x = round(x, 1)
+    return int(x) if x == int(x) else x
+
+
+def size_text(n_bytes):
+    gb = n_bytes / 1e9
+    return f"{gb / 1000:.1f} TB" if gb >= 1000 else f"{int(gb)} GB"
+
+
+def collect_host(pve, node_hint):
+    nodes = pve.get("/nodes") or []
+    names = [n["node"] for n in nodes]
+    if node_hint:
+        if node_hint not in names:
+            raise Fail(f"node {node_hint} not found on {pve.tailnet_name} (has: {', '.join(names)})")
+        node = node_hint
+    elif len(names) == 1:
+        node = names[0]
+    else:
+        raise Fail(f"{pve.tailnet_name} is a cluster ({', '.join(names)}); set PVE_NODE in its env file")
+
+    st = pve.get(f"/nodes/{node}/status")
+    cpu = st.get("cpuinfo", {})
+    ver = (st.get("pveversion") or "").split("/")
+    pve_ver = ver[1] if len(ver) > 1 else "?"
+    kernel = (st.get("current-kernel") or {}).get("release") or st.get("kversion", "")
+    cpu_text = "{} ({}x{} cores, {} threads)".format(
+        (cpu.get("model") or "?").strip(), cpu.get("sockets", 1), cpu.get("cores", "?"), cpu.get("cpus", "?"))
+    ram_gb = round((st.get("memory") or {}).get("total", 0) / 1073741824)
+
+    disks = pve.get(f"/nodes/{node}/disks/list", optional=True) or []
+    parts = []
+    for d in sorted(disks, key=lambda d: d.get("devpath", "")):
+        size = int(d.get("size") or 0)
+        if size < 1e9:
+            continue
+        kind = {"nvme": "NVMe SSD", "ssd": "SSD", "hdd": "HDD"}.get((d.get("type") or "").lower(), (d.get("type") or "disk"))
+        if "nvme" in (d.get("devpath") or ""):
+            kind = "NVMe SSD"
+        model = (d.get("model") or "").strip()
+        parts.append(f"{size_text(size)} {kind}" + (f" {model}" if model else ""))
+
+    ip = gateway = iface = ""
+    for n in pve.get(f"/nodes/{node}/network", optional=True) or []:
+        if n.get("gateway"):
+            iface = n.get("iface", "")
+            ip = (n.get("cidr") or n.get("address") or "").split("/")[0]
+            gateway = n.get("gateway", "")
+            break
+
+    return {
+        "node": node,
+        "os": f"Proxmox VE {pve_ver}" + (f" (kernel {kernel})" if kernel else ""),
+        "cpu": cpu_text,
+        "ram_gb": ram_gb,
+        "storage": ", ".join(parts),
+        "ip": ip,
+        "gateway": gateway,
+        "iface": iface,
+    }
+
+
+def parse_kv(s):
+    out = {}
+    for part in (s or "").split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k] = v
+    return out
+
+
+def collect_vms(pve, node):
+    vms = []
+    for v in sorted(pve.get(f"/nodes/{node}/qemu") or [], key=lambda v: int(v["vmid"])):
+        vmid = int(v["vmid"])
+        cfg = pve.get(f"/nodes/{node}/qemu/{vmid}/config")
+        if int(cfg.get("template", v.get("template", 0)) or 0) == 1:
+            vms.append({"vmid": vmid, "name": cfg.get("name", f"vm{vmid}"), "template": True})
+            continue
+        sockets = int(cfg.get("sockets", 1) or 1)
+        cores = int(cfg.get("cores", 1) or 1)
+        disks = []
+        for k in sorted(cfg):
+            if re.match(r"^(scsi|virtio|sata|ide)\d+$", k) and "media=cdrom" not in str(cfg[k]):
+                size = parse_kv(str(cfg[k])).get("size")
+                if size:
+                    disks.append(size)
+        mac = ""
+        m = MAC_RE.search(str(cfg.get("net0", "")))
+        if m:
+            mac = m.group(1).upper()
+        uuid = parse_kv(str(cfg.get("smbios1", ""))).get("uuid", "")
+        created = ""
+        ctime = parse_kv(str(cfg.get("meta", ""))).get("ctime")
+        if ctime and ctime.isdigit():
+            created = datetime.fromtimestamp(int(ctime), timezone.utc).strftime("%Y-%m-%d")
+        ip = os_name = ""
+        if v.get("status") == "running" and str(cfg.get("agent", "0")).split(",")[0] in ("1", "enabled=1"):
+            # Needs VM.GuestAgent.Audit (PVE 9) or VM.Monitor; PVEAuditor may not have it. Optional.
+            res = pve.get(f"/nodes/{node}/qemu/{vmid}/agent/network-get-interfaces", optional=True)
+            ips = []
+            for itf in ((res or {}).get("result") or []):
+                if itf.get("name") == "lo":
+                    continue
+                for a in itf.get("ip-addresses") or []:
+                    addr = a.get("ip-address", "")
+                    if a.get("ip-address-type") == "ipv4" and not re.match(r"^(127\.|172\.1[7-9]\.)", addr):
+                        ips.append(addr)
+            ip = ips[0] if ips else ""
+            osi = pve.get(f"/nodes/{node}/qemu/{vmid}/agent/get-osinfo", optional=True)
+            os_name = ((osi or {}).get("result") or {}).get("pretty-name", "")
+        vms.append({
+            "vmid": vmid, "name": cfg.get("name", f"vm{vmid}"), "template": False,
+            "vcpus": sockets * cores, "ram_gb": whole(int(cfg.get("memory", 0) or 0) / 1024),
+            "storage": ", ".join(disks), "mac": mac, "uuid": uuid, "created": created,
+            "ip": ip, "os": os_name, "status": v.get("status", ""),
+        })
+    return vms
+
+
+# ---------- desired ITFlow state ----------
+
+def notes_block(lines):
+    return "\n".join([NOTES_BEGIN] + lines + [NOTES_END])
+
+
+def merge_notes(existing, block):
+    existing = existing or ""
+    pat = re.compile(re.escape(NOTES_BEGIN) + r".*?" + re.escape(NOTES_END), re.S)
+    if pat.search(existing):
+        return pat.sub(lambda _m: block, existing, count=1)
+    return (existing.rstrip() + "\n\n" + block) if existing.strip() else block
+
+
+def desired_host(h, name, pve):
+    return {
+        "asset_name": name,
+        "asset_type": "Server",
+        "asset_description": "Proxmox host for security applications",
+        "asset_make": "", "asset_model": "", "asset_serial": "",  # not in the API; techs fill from the case
+        "asset_os": h["os"],
+        "asset_ip": h["ip"],
+        "asset_mac": "",
+        "asset_status": "Deployed",
+        "specs": {"cpu": h["cpu"], "ram_gb": h["ram_gb"], "storage": h["storage"]},
+        "notes": notes_block([x for x in [
+            f"Proxmox node: {h['node']}",
+            f"Tailscale: {pve.tailnet_name}",
+            f"Web UI: https://{h['ip']}:8006" if h["ip"] else "",
+            f"Gateway: {h['gateway']} via {h['iface']}" if h["gateway"] else "",
+        ] if x]),
+    }
+
+
+def vm_description(name):
+    for suffix, text in VM_ROLES:
+        if name.endswith(suffix):
+            return text
+    return ""
+
+
+def desired_vm(v, host_name, host_node):
+    return {
+        "asset_name": v["name"],
+        "asset_type": "Virtual Machine",
+        "asset_description": vm_description(v["name"]),
+        "asset_make": "Proxmox VE",
+        "asset_model": f"QEMU VM {v['vmid']}",
+        "asset_serial": "",
+        "asset_os": v["os"],
+        "asset_ip": v["ip"],
+        "asset_mac": v["mac"],
+        "asset_status": "Deployed",
+        "specs": {"vm_host": None, "vcpus": v["vcpus"], "ram_gb": v["ram_gb"], "storage": v["storage"]},
+        "notes": notes_block([x for x in [
+            f"Proxmox VMID {v['vmid']} on {host_node} (host asset {host_name})",
+            f"SMBIOS UUID: {v['uuid']}" if v["uuid"] else "",
+            f"Created: {v['created']}" if v["created"] else "",
+        ] if x]),
+    }
+
+
+# ---------- matching and diff ----------
+
+TECH_OWNED = ("asset_description", "asset_make", "asset_model", "asset_serial", "asset_status")
+ATLAS_OWNED = ("asset_type", "asset_os", "asset_ip", "asset_mac")
+ROW_FIELD = {"asset_ip": "interface_ip", "asset_mac": "interface_mac"}
+
+
+def norm(v):
+    if v is None:
+        return ""
+    s = str(v).strip()
+    try:
+        f = float(s)
+        return str(int(f)) if f == int(f) else str(f)
+    except ValueError:
+        return s
+
+
+def find_match(rows, name, mac):
+    by_name = [r for r in rows if (r.get("asset_name") or "").strip().lower() == name.lower()]
+    if len(by_name) > 1:
+        raise Fail(f"{len(by_name)} assets named {name} for this client (ids {', '.join(str(r['asset_id']) for r in by_name)}); fix in ITFlow first", 3)
+    hit = by_name[0] if by_name else None
+    if not hit and mac:
+        by_mac = [r for r in rows if (r.get("interface_mac") or "").upper() == mac.upper()]
+        if len(by_mac) > 1:
+            raise Fail(f"{len(by_mac)} assets with MAC {mac}; fix in ITFlow first", 3)
+        hit = by_mac[0] if by_mac else None
+    if hit and hit.get("asset_archived_at"):
+        raise Fail(f"{name} matches archived asset id {hit['asset_id']}; restore or rename it in ITFlow first", 3)
+    return hit
+
+
+def plan_change(want, row):
+    """Returns (action, payload_fields, specs, changes[(field, old, new)])."""
+    if row is None:
+        fields = {k: v for k, v in want.items() if k not in ("specs", "notes") and v not in ("", None)}
+        fields["asset_notes"] = want["notes"]
+        specs = {k: v for k, v in want["specs"].items() if v not in ("", None)}
+        changes = [(k, "", v) for k, v in fields.items() if k != "asset_notes"]
+        changes += [(f"spec {k}", "", v) for k, v in specs.items()]
+        changes.append(("asset_notes", "", "(atlas block added)"))
+        return "CREATE", fields, specs, changes
+
+    fields, changes = {}, []
+    for k in TECH_OWNED + ATLAS_OWNED:
+        new = want.get(k, "")
+        if new in ("", None):
+            continue  # never blank a field
+        old = row.get(ROW_FIELD.get(k, k)) or ""
+        if k in TECH_OWNED and str(old).strip():
+            continue  # techs own it once it has a value
+        if k == "asset_mac":
+            same = str(old).upper() == str(new).upper()
+        else:
+            same = norm(old) == norm(new)
+        if not same:
+            fields[k] = new
+            changes.append((k, old, new))
+    have_specs = row.get("asset_specs") or {}
+    specs = {}
+    for k, new in want["specs"].items():
+        if new in ("", None):
+            continue
+        old = have_specs.get(k, "")
+        if norm(old) != norm(new):
+            specs[k] = new
+            changes.append((f"spec {k}", old, new))
+    merged = merge_notes(row.get("asset_notes"), want["notes"])
+    if merged.strip() != (row.get("asset_notes") or "").strip():
+        fields["asset_notes"] = merged
+        changes.append(("asset_notes", "(atlas block)", "(atlas block refreshed)"))
+    if not fields and not specs:
+        return "NO CHANGE", {}, {}, []
+    return "UPDATE", fields, specs, changes
+
+
+def show(label, action, row, changes):
+    ident = f" (asset id {row['asset_id']})" if row else ""
+    print(f"\n[{action}] {label}{ident}")
+    for f, old, new in changes:
+        old_s = str(old) if str(old) != "" else "(empty)"
+        print(f"    {f:<20} {old_s}  ->  {new}")
+
+
+# ---------- main ----------
+
+def main(argv):
+    apply = False
+    if argv and argv[0] == "--apply":
+        apply, argv = True, argv[1:]
+    if "--apply" in argv:
+        raise Fail("--apply must be the first argument")
+    vms_too = "--vms" in argv
+    args = [a for a in argv if a != "--vms"]
+    if len(args) != 2 or any(a.startswith("-") for a in args):
+        raise Fail("usage: itflow-asset-push [--apply] <client-slug> <host> [--vms]")
+    slug, host = args
+    for v in (slug, host):
+        if not SLUG_RE.match(v):
+            raise Fail(f"bad name {v!r}: lowercase letters, digits and dashes only")
+
+    main_env = read_env(MAIN_ENV)
+    clients = read_env(CLIENTS)
+    if slug not in clients or not clients[slug].isdigit():
+        raise Fail(f"client {slug} is not in {CLIENTS}; refusing")
+    client_id = int(clients[slug])
+    pve_path = os.path.join(PVE_DIR, f"{host}.env")
+    pve_env = read_env(pve_path)
+    if pve_env.get("PVE_CLIENT") != slug:
+        raise Fail(f"{pve_path} belongs to client {pve_env.get('PVE_CLIENT') or '(unset)'}, not {slug}; refusing")
+    suffix = main_env.get("HOST_NAME_SUFFIX", "")
+
+    pve = Proxmox(pve_env, pve_path)
+    itf = ITFlow(main_env, MAIN_ENV)
+
+    h = collect_host(pve, pve_env.get("PVE_NODE"))
+    host_name = pve_env.get("PVE_ASSET_NAME") or (h["node"] + suffix)
+    vms = collect_vms(pve, h["node"]) if vms_too else []
+
+    rows = itf.assets_for_client(client_id)
+    mode = "APPLY" if apply else "DRY RUN (nothing written; repeat with --apply first to write)"
+    print(f"itflow-asset-push {mode}\nclient {slug} (ITFlow client_id {client_id}), Proxmox {pve.tailnet_name} node {h['node']}, {len(rows)} existing assets")
+
+    want_h = desired_host(h, host_name, pve)
+    row_h = find_match(rows, host_name, "")
+    if row_h and (row_h.get("asset_type") or "") not in ("", "Server"):
+        raise Fail(f"{host_name} exists as type {row_h['asset_type']} (id {row_h['asset_id']}), not Server; fix in ITFlow first", 3)
+    act_h, f_h, s_h, ch_h = plan_change(want_h, row_h)
+    show(f"Server {host_name}", act_h, row_h, ch_h)
+
+    plans = []
+    for v in vms:
+        if v["template"]:
+            print(f"\n[SKIP] VM {v['vmid']} {v['name']} is a template")
+            continue
+        want = desired_vm(v, host_name, h["node"])
+        row = find_match(rows, v["name"], v["mac"])
+        if row and (row.get("asset_type") or "") not in ("", "Virtual Machine"):
+            raise Fail(f"{v['name']} matches asset id {row['asset_id']} of type {row['asset_type']}; fix in ITFlow first", 3)
+        want["specs"]["vm_host"] = row_h["asset_id"] if row_h else "(new host asset)"
+        act, f, s, ch = plan_change(want, row)
+        show(f"Virtual Machine {v['name']} (VMID {v['vmid']})", act, row, ch)
+        if not v["ip"]:
+            print("    note: no IP from the guest agent; left as is")
+        plans.append((want, row, act, f, s))
+
+    writes = (act_h != "NO CHANGE") + sum(1 for p in plans if p[2] != "NO CHANGE")
+    if not apply:
+        print(f"\n{writes} write(s) would be made.")
+        return 0
+
+    host_id = row_h["asset_id"] if row_h else None
+    done = 0
+    if act_h == "CREATE":
+        payload = dict(f_h, client_id=client_id, asset_specs=s_h)
+        host_id, lost = itf.create(payload)
+        print(f"created host {host_name} -> asset id {host_id}" + (f" (specs not kept: {lost})" if lost else ""))
+        done += 1
+    elif act_h == "UPDATE":
+        payload = dict(f_h, asset_id=row_h["asset_id"], client_id=client_id)
+        if s_h:
+            payload["asset_specs"] = s_h
+        lost = itf.update(payload)
+        print(f"updated host {host_name} (asset id {row_h['asset_id']})" + (f" (specs not kept: {lost})" if lost else ""))
+        done += 1
+
+    for want, row, act, f, s in plans:
+        if act == "NO CHANGE":
+            continue
+        if s.get("vm_host") == "(new host asset)":
+            s["vm_host"] = host_id
+        if act == "CREATE":
+            new_id, lost = itf.create(dict(f, client_id=client_id, asset_specs=s))
+            print(f"created VM {want['asset_name']} -> asset id {new_id}" + (f" (specs not kept: {lost})" if lost else ""))
+        else:
+            payload = dict(f, asset_id=row["asset_id"], client_id=client_id)
+            if s:
+                payload["asset_specs"] = s
+            lost = itf.update(payload)
+            print(f"updated VM {want['asset_name']} (asset id {row['asset_id']})" + (f" (specs not kept: {lost})" if lost else ""))
+        done += 1
+    print(f"\n{done} write(s) made.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Fail as e:
+        print(f"itflow-asset-push: {e}", file=sys.stderr)
+        sys.exit(e.code)
