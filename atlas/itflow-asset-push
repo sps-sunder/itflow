@@ -161,7 +161,9 @@ class ITFlow:
         try:
             doc = json.loads(data or b"{}")
         except ValueError:
-            raise Fail(f"ITFlow {endpoint} returned HTTP {status} and no JSON", 4)
+            snippet = re.sub(r"\s+", " ", (data or b"")[:300].decode("utf-8", "replace")).strip()
+            raise Fail(f"ITFlow {endpoint} returned HTTP {status} and no JSON, so something in front of ITFlow "
+                       f"(proxy, WAF, wrong ITFLOW_URL) answered. Body starts: {snippet!r}", 4)
         if status in (401, 403):
             raise Fail(f"ITFlow refused {endpoint} (HTTP {status}): {doc.get('message', '')}", 4)
         return doc
